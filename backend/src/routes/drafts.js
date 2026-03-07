@@ -45,14 +45,43 @@ module.exports.getFullDraftState = getFullDraftState;
 
 // POST /api/drafts — create a new draft
 router.post('/', async (req, res) => {
-  const { name, numRounds, numPlayers, secondsPerPick, items, hostName } = req.body;
+  const {
+    name, numRounds, numPlayers, items, hostName,
+    // Snake-specific
+    secondsPerPick,
+    // Auction-specific
+    draftType, budgetPerPlayer, secondsPerNomination, secondsPerBid,
+  } = req.body;
 
-  if (!name || !numRounds || !numPlayers || !secondsPerPick || !items?.length || !hostName) {
+  const type = draftType === 'auction' ? 'auction' : 'snake';
+
+  // Common validation
+  if (!name || !numRounds || !numPlayers || !items?.length || !hostName) {
     return res.status(400).json({ error: 'Missing required fields' });
+  }
+  if (numRounds < 1) return res.status(400).json({ error: 'Must have at least 1 round.' });
+  if (numPlayers < 2) return res.status(400).json({ error: 'Must have at least 2 players.' });
+
+  // Type-specific validation
+  if (type === 'auction') {
+    if (!budgetPerPlayer || budgetPerPlayer < numRounds) {
+      return res.status(400).json({ error: `Budget must be at least $${numRounds} (enough for all roster slots at $1 each).` });
+    }
+    if (!secondsPerNomination || secondsPerNomination < 5) {
+      return res.status(400).json({ error: 'Nomination timer must be at least 5 seconds.' });
+    }
+    if (!secondsPerBid || secondsPerBid < 5) {
+      return res.status(400).json({ error: 'Bid timer must be at least 5 seconds.' });
+    }
+  } else {
+    if (!secondsPerPick || secondsPerPick < 5) {
+      return res.status(400).json({ error: 'Minimum 5 seconds per pick.' });
+    }
   }
 
   const totalPicks = numRounds * numPlayers;
-  if (items.length < totalPicks) {
+  const itemList = items.map((i) => (typeof i === 'string' ? i.trim() : i)).filter(Boolean);
+  if (itemList.length < totalPicks) {
     return res.status(400).json({
       error: `Need at least ${totalPicks} items for ${numRounds} rounds with ${numPlayers} players`,
     });
@@ -62,7 +91,7 @@ router.post('/', async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Generate unique room code (retry on collision)
+    // Generate unique room code
     let roomCode;
     let attempts = 0;
     while (attempts < 5) {
@@ -74,15 +103,23 @@ router.post('/', async (req, res) => {
 
     // Insert draft
     const draftResult = await client.query(
-      `INSERT INTO drafts (room_code, name, num_rounds, num_players, seconds_per_pick)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [roomCode, name, numRounds, numPlayers, secondsPerPick]
+      `INSERT INTO drafts
+         (room_code, name, num_rounds, num_players, draft_type,
+          seconds_per_pick, budget_per_player, seconds_per_nomination, seconds_per_bid)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [
+        roomCode, name, numRounds, numPlayers, type,
+        type === 'snake' ? secondsPerPick : null,
+        type === 'auction' ? budgetPerPlayer : null,
+        type === 'auction' ? secondsPerNomination : null,
+        type === 'auction' ? secondsPerBid : null,
+      ]
     );
     const draft = draftResult.rows[0];
 
-    // Insert all items in one multi-row INSERT
-    const itemPlaceholders = items.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2})`).join(', ');
-    const itemParams = items.flatMap((itemName) => [draft.id, itemName.trim()]);
+    // Insert all items
+    const itemPlaceholders = itemList.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2})`).join(', ');
+    const itemParams = itemList.flatMap((itemName) => [draft.id, itemName]);
     await client.query(
       `INSERT INTO draft_items (draft_id, name) VALUES ${itemPlaceholders}`,
       itemParams
@@ -137,7 +174,6 @@ router.post('/:code/join', async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Lock the draft row to prevent race conditions
     const draftResult = await client.query(
       'SELECT * FROM drafts WHERE room_code = $1 FOR UPDATE',
       [code.toUpperCase()]
@@ -170,7 +206,6 @@ router.post('/:code/join', async (req, res) => {
       }
     }
 
-    // Count existing participants
     const countResult = await client.query(
       'SELECT COUNT(*) FROM draft_participants WHERE draft_id = $1',
       [draft.id]

@@ -120,6 +120,9 @@ textarea { resize: vertical; min-height: 120px; }
 .btn-danger { background: var(--danger); color: #fff; }
 .btn-danger:hover:not(:disabled) { background: #dc2626; }
 
+.btn-warning { background: #92400e; color: #fcd34d; }
+.btn-warning:hover:not(:disabled) { background: #b45309; }
+
 .btn-ghost {
   background: transparent;
   color: var(--text-muted);

@@ -35,11 +35,12 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(publicPath, 'index.html'));
 });
 
-// Socket.io — shared timer state across all connections
-const activeTimers = new Map(); // roomCode → { timeout, interval }
+// Socket.io — shared state across all connections
+const activeTimers = new Map();   // roomCode → { timeout, interval }
+const activeAuctions = new Map(); // roomCode → current auction state
 
 io.on('connection', (socket) => {
-  registerDraftHandlers(io, socket, activeTimers);
+  registerDraftHandlers(io, socket, activeTimers, activeAuctions);
 });
 
 const PORT = process.env.PORT || 3001;

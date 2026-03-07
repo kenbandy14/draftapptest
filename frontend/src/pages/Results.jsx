@@ -42,6 +42,18 @@ export default function Results() {
   if (!state) return null;
 
   const { draft, participants, picks } = state;
+  const isAuction = draft.draft_type === 'auction';
+
+  // For auction: compute total spent per participant
+  const spentByParticipant = {};
+  if (isAuction) {
+    participants.forEach((p) => { spentByParticipant[p.id] = 0; });
+    picks.forEach((pick) => {
+      if (pick.participant_id && pick.bid_amount) {
+        spentByParticipant[pick.participant_id] = (spentByParticipant[pick.participant_id] || 0) + pick.bid_amount;
+      }
+    });
+  }
 
   return (
     <div className="page-wide">
@@ -50,11 +62,36 @@ export default function Results() {
           <div className="badge badge-success mb-1">Draft Complete</div>
           <h1>{draft.name}</h1>
           <p className="text-muted text-sm">
-            {draft.num_rounds} rounds · {draft.num_players} players · {picks.length} total picks
+            {isAuction ? '🔨 Auction' : '🐍 Snake'} · {draft.num_rounds} {isAuction ? 'roster slots' : 'rounds'} ·{' '}
+            {draft.num_players} players · {picks.length} total picks
           </p>
         </div>
         <button className="btn btn-ghost" onClick={() => navigate('/')}>← Home</button>
       </div>
+
+      {/* Auction summary: budget overview per player */}
+      {isAuction && (
+        <div className="card mb-2">
+          <h2 className="mb-2">Budget Summary</h2>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '0.75rem' }}>
+            {participants.map((p) => {
+              const spent = spentByParticipant[p.id] ?? 0;
+              const remaining = draft.budget_per_player - spent;
+              return (
+                <div key={p.id} style={{
+                  background: 'var(--surface2)',
+                  borderRadius: 'var(--radius)',
+                  padding: '0.75rem',
+                }}>
+                  <div style={{ fontWeight: 600, marginBottom: '0.25rem' }}>{p.display_name}</div>
+                  <div className="text-sm text-muted">Spent: <strong style={{ color: 'var(--text)' }}>${spent}</strong></div>
+                  <div className="text-sm text-muted">Remaining: <strong style={{ color: 'var(--success)' }}>${remaining}</strong></div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="card mb-2">
         <h2 className="mb-2">Final Draft Board</h2>
@@ -64,6 +101,7 @@ export default function Results() {
           numRounds={draft.num_rounds}
           currentPickerId={null}
           myParticipantId={null}
+          isAuction={isAuction}
         />
       </div>
 
@@ -84,8 +122,11 @@ export default function Results() {
               <span className="text-muted" style={{ minWidth: 24, textAlign: 'right', fontFamily: 'monospace' }}>
                 {pick.overall_pick}.
               </span>
-              <span className="text-muted text-sm">Rd {pick.round}</span>
+              {!isAuction && <span className="text-muted text-sm">Rd {pick.round}</span>}
               <span style={{ flex: 1, fontWeight: 600 }}>{pick.item_name}</span>
+              {isAuction && pick.bid_amount != null && (
+                <span style={{ fontWeight: 600, color: 'var(--primary)' }}>${pick.bid_amount}</span>
+              )}
               <span className="text-muted">{pick.display_name}</span>
             </div>
           ))}

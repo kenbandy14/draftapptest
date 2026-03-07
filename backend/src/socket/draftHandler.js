@@ -11,7 +11,7 @@ function computePickerForOverall(overallPick, numPlayers) {
   return { pickOrder: pickerIndex + 1, round };
 }
 
-module.exports = function registerDraftHandlers(io, socket, activeTimers) {
+module.exports = function registerDraftHandlers(io, socket, activeTimers, activeAuctions) {
 
   // ─── Timer helpers ────────────────────────────────────────────────────────
 
@@ -43,7 +43,7 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
     activeTimers.set(roomCode, { timeout, interval });
   }
 
-  // ─── Pick execution (used by both make_pick and auto-pick) ───────────────
+  // ─── SNAKE DRAFT: Pick execution ──────────────────────────────────────────
 
   async function executePick(draft, participant, item) {
     const overallPick = draft.current_pick_number;
@@ -56,7 +56,6 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
     try {
       await client.query('BEGIN');
 
-      // Insert the pick
       const pickResult = await client.query(
         `INSERT INTO draft_picks
            (draft_id, participant_id, item_id, round, pick_in_round, overall_pick)
@@ -64,7 +63,6 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
         [draft.id, participant.id, item.id, round, pickInRound, overallPick]
       );
 
-      // Mark item as drafted
       await client.query(
         'UPDATE draft_items SET is_drafted = true WHERE id = $1',
         [item.id]
@@ -83,7 +81,6 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
 
         clearTimer(roomCode);
 
-        // Fetch all picks for the final results
         const allPicksResult = await db.query(
           `SELECT dp.*, di.name AS item_name, dpart.display_name
            FROM draft_picks dp
@@ -120,7 +117,6 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
           timerSeconds: draft.seconds_per_pick,
         });
 
-        // Start timer for next pick
         startTimer(roomCode, draft.seconds_per_pick, () => {
           autoPickForDraft(roomCode, draft.id, nextPickNumber, draft.seconds_per_pick, numPlayers, draft.num_rounds);
         });
@@ -133,25 +129,20 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
     }
   }
 
-  // ─── Auto-pick when timer expires ────────────────────────────────────────
-
   async function autoPickForDraft(roomCode, draftId, currentPickNumber, secondsPerPick, numPlayers, numRounds) {
     try {
-      // Refetch draft to ensure we have current state
       const draftResult = await db.query('SELECT * FROM drafts WHERE id = $1', [draftId]);
       const draft = draftResult.rows[0];
 
       if (!draft || draft.status !== 'active') return;
       if (draft.current_pick_number !== currentPickNumber) return; // stale timer
 
-      // Find first available item
       const itemResult = await db.query(
         'SELECT * FROM draft_items WHERE draft_id = $1 AND is_drafted = false ORDER BY name ASC LIMIT 1',
         [draftId]
       );
 
       if (!itemResult.rows[0]) {
-        // No items left — mark complete
         await db.query('UPDATE drafts SET status = $1 WHERE id = $2', ['complete', draftId]);
         io.to(roomCode).emit('draft_complete', { picks: [] });
         return;
@@ -176,17 +167,255 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
     }
   }
 
+  // ─── AUCTION DRAFT: Nomination and bidding ────────────────────────────────
+
+  // Get all participants with their pick counts for a draft
+  async function getParticipantsWithStats(draftId) {
+    const result = await db.query(
+      `SELECT dp.id, dp.display_name, dp.pick_order, dp.is_host, dp.budget_remaining,
+              COUNT(pick.id)::int AS picks_count
+       FROM draft_participants dp
+       LEFT JOIN draft_picks pick ON pick.participant_id = dp.id
+       WHERE dp.draft_id = $1
+       GROUP BY dp.id
+       ORDER BY dp.pick_order`,
+      [draftId]
+    );
+    return result.rows;
+  }
+
+  // Determine which participant should nominate for a given nomination number,
+  // skipping players whose rosters are already full.
+  async function getNominator(draftId, nominationNumber, numPlayers, numRounds) {
+    const participants = await getParticipantsWithStats(draftId);
+    const startIndex = (nominationNumber - 1) % numPlayers;
+
+    for (let offset = 0; offset < numPlayers; offset++) {
+      const idx = (startIndex + offset) % numPlayers;
+      const p = participants[idx];
+      if (p && p.picks_count < numRounds) return p;
+    }
+    return null; // All rosters full
+  }
+
+  // Start the nomination phase for a given nomination number
+  async function startNominationPhase(roomCode, draft) {
+    const nominationNumber = draft.current_pick_number;
+    const nominator = await getNominator(draft.id, nominationNumber, draft.num_players, draft.num_rounds);
+
+    if (!nominator) return; // Draft should be complete
+
+    activeAuctions.set(roomCode, {
+      phase: 'nominating',
+      nominatorId: nominator.id,
+      nominationNumber,
+      timerStartedAt: Date.now(),
+      timerDuration: draft.seconds_per_nomination * 1000,
+    });
+
+    io.to(roomCode).emit('nomination_phase', {
+      nominatorId: nominator.id,
+      timerSeconds: draft.seconds_per_nomination,
+    });
+
+    startTimer(roomCode, draft.seconds_per_nomination, () => {
+      autoNominate(roomCode, draft.id, nominationNumber);
+    });
+  }
+
+  // Auto-nominate the first available item when nomination timer expires
+  async function autoNominate(roomCode, draftId, nominationNumber) {
+    try {
+      const draftResult = await db.query('SELECT * FROM drafts WHERE id = $1', [draftId]);
+      const draft = draftResult.rows[0];
+      if (!draft || draft.status !== 'active' || draft.current_pick_number !== nominationNumber) return;
+
+      const currentAuction = activeAuctions.get(roomCode);
+      if (!currentAuction || currentAuction.phase !== 'nominating') return;
+
+      const itemResult = await db.query(
+        'SELECT * FROM draft_items WHERE draft_id = $1 AND is_drafted = false ORDER BY name ASC LIMIT 1',
+        [draftId]
+      );
+
+      if (!itemResult.rows[0]) return;
+      const item = itemResult.rows[0];
+
+      io.to(roomCode).emit('auto_nominated', {
+        itemName: item.name,
+        nominatorId: currentAuction.nominatorId,
+      });
+
+      await startBiddingPhase(roomCode, draft, item, currentAuction.nominatorId);
+    } catch (err) {
+      console.error('Auto-nominate failed:', err);
+    }
+  }
+
+  // Transition to bidding phase for a nominated item
+  async function startBiddingPhase(roomCode, draft, item, nominatorId) {
+    activeAuctions.set(roomCode, {
+      phase: 'bidding',
+      itemId: item.id,
+      itemName: item.name,
+      nominatorId,
+      highBid: 0,
+      highBidderId: null,
+      nominationNumber: draft.current_pick_number,
+      timerStartedAt: Date.now(),
+      timerDuration: draft.seconds_per_bid * 1000,
+    });
+
+    io.to(roomCode).emit('item_nominated', {
+      item: { id: item.id, name: item.name },
+      nominatorId,
+      timerSeconds: draft.seconds_per_bid,
+    });
+
+    startTimer(roomCode, draft.seconds_per_bid, () => {
+      resolveAuction(roomCode, draft.id, draft.current_pick_number);
+    });
+  }
+
+  // Resolve the auction: award item to highest bidder (or nominator at $1 if no bids)
+  async function resolveAuction(roomCode, draftId, nominationNumber) {
+    try {
+      const auction = activeAuctions.get(roomCode);
+      if (!auction || auction.phase !== 'bidding' || auction.nominationNumber !== nominationNumber) return;
+
+      const draftResult = await db.query('SELECT * FROM drafts WHERE id = $1', [draftId]);
+      const draft = draftResult.rows[0];
+      if (!draft || draft.status !== 'active' || draft.current_pick_number !== nominationNumber) return;
+
+      // Determine winner: highest bidder, or nominator for $1 if no bids
+      let winnerId = auction.highBidderId || auction.nominatorId;
+      let winAmount = auction.highBid > 0 ? auction.highBid : 1;
+
+      const [winnerResult, itemResult] = await Promise.all([
+        db.query('SELECT * FROM draft_participants WHERE id = $1', [winnerId]),
+        db.query('SELECT * FROM draft_items WHERE id = $1', [auction.itemId]),
+      ]);
+
+      const winner = winnerResult.rows[0];
+      const item = itemResult.rows[0];
+      if (!winner || !item) return;
+
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+
+        const overallPick = nominationNumber;
+        const round = Math.ceil(overallPick / draft.num_players);
+        const pickInRound = ((overallPick - 1) % draft.num_players) + 1;
+
+        const pickResult = await client.query(
+          `INSERT INTO draft_picks
+             (draft_id, participant_id, item_id, round, pick_in_round, overall_pick, bid_amount)
+           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+          [draftId, winnerId, auction.itemId, round, pickInRound, overallPick, winAmount]
+        );
+
+        await client.query('UPDATE draft_items SET is_drafted = true WHERE id = $1', [auction.itemId]);
+
+        await client.query(
+          'UPDATE draft_participants SET budget_remaining = budget_remaining - $1 WHERE id = $2',
+          [winAmount, winnerId]
+        );
+
+        const nextPickNumber = nominationNumber + 1;
+        const totalPicks = draft.num_rounds * draft.num_players;
+        const isComplete = nextPickNumber > totalPicks;
+
+        if (isComplete) {
+          await client.query(
+            'UPDATE drafts SET status = $1, current_pick_number = $2 WHERE id = $3',
+            ['complete', nextPickNumber, draftId]
+          );
+          await client.query('COMMIT');
+
+          activeAuctions.delete(roomCode);
+          clearTimer(roomCode);
+
+          const allPicksResult = await db.query(
+            `SELECT dp.*, di.name AS item_name, dpart.display_name
+             FROM draft_picks dp
+             JOIN draft_items di ON dp.item_id = di.id
+             JOIN draft_participants dpart ON dp.participant_id = dpart.id
+             WHERE dp.draft_id = $1
+             ORDER BY dp.overall_pick`,
+            [draftId]
+          );
+
+          io.to(roomCode).emit('draft_complete', { picks: allPicksResult.rows });
+        } else {
+          await client.query(
+            'UPDATE drafts SET current_pick_number = $1 WHERE id = $2',
+            [nextPickNumber, draftId]
+          );
+          await client.query('COMMIT');
+
+          const updatedWinnerResult = await db.query(
+            'SELECT budget_remaining FROM draft_participants WHERE id = $1',
+            [winnerId]
+          );
+          const winnerBudgetRemaining = updatedWinnerResult.rows[0]?.budget_remaining ?? 0;
+
+          io.to(roomCode).emit('auction_won', {
+            pick: {
+              ...pickResult.rows[0],
+              item_name: item.name,
+              display_name: winner.display_name,
+            },
+            winnerId,
+            winAmount,
+            winnerBudgetRemaining,
+          });
+
+          activeAuctions.delete(roomCode);
+
+          // Start next nomination phase
+          await startNominationPhase(roomCode, { ...draft, current_pick_number: nextPickNumber });
+        }
+      } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('Resolve auction transaction failed:', err);
+      } finally {
+        client.release();
+      }
+    } catch (err) {
+      console.error('Resolve auction failed:', err);
+    }
+  }
+
   // ─── join_room ────────────────────────────────────────────────────────────
 
   socket.on('join_room', async ({ roomCode, participantId }) => {
     if (!roomCode) return;
-    socket.join(roomCode);
+    const code = roomCode.toUpperCase();
+    socket.join(code);
 
     try {
-      const state = await getFullDraftState(roomCode.toUpperCase());
+      const state = await getFullDraftState(code);
       if (!state) return;
 
-      socket.emit('room_state', { ...state, myParticipantId: participantId });
+      // Include current auction state so reconnecting players can restore UI
+      const currentAuction = activeAuctions.get(code);
+      let auctionState = null;
+      if (currentAuction) {
+        const elapsed = Date.now() - (currentAuction.timerStartedAt || Date.now());
+        const timerRemaining = Math.max(0, Math.ceil((currentAuction.timerDuration - elapsed) / 1000));
+        auctionState = {
+          phase: currentAuction.phase,
+          nominatorId: currentAuction.nominatorId,
+          itemId: currentAuction.itemId,
+          itemName: currentAuction.itemName,
+          highBid: currentAuction.highBid || 0,
+          highBidderId: currentAuction.highBidderId,
+          timerRemaining,
+        };
+      }
+
+      socket.emit('room_state', { ...state, myParticipantId: participantId, currentAuction: auctionState });
     } catch (err) {
       console.error('Error sending room state:', err);
     }
@@ -196,59 +425,72 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
 
   socket.on('start_draft', async ({ roomCode, participantId }) => {
     try {
-      // Verify requester is the host
+      const code = roomCode.toUpperCase();
+
       const hostCheck = await db.query(
         'SELECT is_host FROM draft_participants WHERE id = $1',
         [participantId]
       );
       if (!hostCheck.rows[0]?.is_host) return;
 
-      // Verify draft is in lobby status
       const draftResult = await db.query(
         'SELECT * FROM drafts WHERE room_code = $1',
-        [roomCode.toUpperCase()]
+        [code]
       );
       const draft = draftResult.rows[0];
       if (!draft || draft.status !== 'lobby') return;
 
-      // Verify all player slots are filled
       const countResult = await db.query(
         'SELECT COUNT(*) FROM draft_participants WHERE draft_id = $1',
         [draft.id]
       );
       if (parseInt(countResult.rows[0].count) < draft.num_players) return;
 
-      // Update status to active, set pick 1
-      await db.query(
-        'UPDATE drafts SET status = $1, current_pick_number = 1 WHERE id = $2',
-        ['active', draft.id]
-      );
-
-      // First picker is always pick_order = 1
-      const firstPickerResult = await db.query(
-        'SELECT * FROM draft_participants WHERE draft_id = $1 AND pick_order = 1',
-        [draft.id]
-      );
-      const firstPicker = firstPickerResult.rows[0];
-
-      io.to(roomCode).emit('draft_started', {
-        firstPickerId: firstPicker.id,
-        timerSeconds: draft.seconds_per_pick,
-      });
-
-      // Start timer for first pick
-      startTimer(roomCode, draft.seconds_per_pick, () => {
-        autoPickForDraft(
-          roomCode, draft.id, 1,
-          draft.seconds_per_pick, draft.num_players, draft.num_rounds
+      if (draft.draft_type === 'auction') {
+        // Initialize each participant's budget
+        await db.query(
+          'UPDATE draft_participants SET budget_remaining = $1 WHERE draft_id = $2',
+          [draft.budget_per_player, draft.id]
         );
-      });
+
+        await db.query(
+          'UPDATE drafts SET status = $1, current_pick_number = 1 WHERE id = $2',
+          ['active', draft.id]
+        );
+
+        io.to(code).emit('draft_started', { draftType: 'auction' });
+
+        await startNominationPhase(code, { ...draft, status: 'active', current_pick_number: 1 });
+
+      } else {
+        // Snake draft
+        await db.query(
+          'UPDATE drafts SET status = $1, current_pick_number = 1 WHERE id = $2',
+          ['active', draft.id]
+        );
+
+        const firstPickerResult = await db.query(
+          'SELECT * FROM draft_participants WHERE draft_id = $1 AND pick_order = 1',
+          [draft.id]
+        );
+        const firstPicker = firstPickerResult.rows[0];
+
+        io.to(code).emit('draft_started', {
+          draftType: 'snake',
+          firstPickerId: firstPicker.id,
+          timerSeconds: draft.seconds_per_pick,
+        });
+
+        startTimer(code, draft.seconds_per_pick, () => {
+          autoPickForDraft(code, draft.id, 1, draft.seconds_per_pick, draft.num_players, draft.num_rounds);
+        });
+      }
     } catch (err) {
       console.error('Error starting draft:', err);
     }
   });
 
-  // ─── make_pick ────────────────────────────────────────────────────────────
+  // ─── make_pick (snake only) ───────────────────────────────────────────────
 
   socket.on('make_pick', async ({ roomCode, participantId, itemId }) => {
     try {
@@ -257,9 +499,8 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
         [roomCode.toUpperCase()]
       );
       const draft = draftResult.rows[0];
-      if (!draft || draft.status !== 'active') return;
+      if (!draft || draft.status !== 'active' || draft.draft_type === 'auction') return;
 
-      // Verify it's this player's turn
       const expectedPicker = computePickerForOverall(draft.current_pick_number, draft.num_players);
       const pickerResult = await db.query(
         'SELECT * FROM draft_participants WHERE draft_id = $1 AND pick_order = $2',
@@ -268,7 +509,6 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
       const picker = pickerResult.rows[0];
       if (!picker || picker.id !== participantId) return;
 
-      // Verify item is available
       const itemResult = await db.query(
         'SELECT * FROM draft_items WHERE id = $1 AND draft_id = $2 AND is_drafted = false',
         [itemId, draft.id]
@@ -281,10 +521,96 @@ module.exports = function registerDraftHandlers(io, socket, activeTimers) {
     }
   });
 
+  // ─── nominate_item (auction only) ────────────────────────────────────────
+
+  socket.on('nominate_item', async ({ roomCode, participantId, itemId }) => {
+    try {
+      const code = roomCode.toUpperCase();
+      const auction = activeAuctions.get(code);
+      if (!auction || auction.phase !== 'nominating') return;
+      if (auction.nominatorId !== participantId) return;
+
+      const draftResult = await db.query('SELECT * FROM drafts WHERE room_code = $1', [code]);
+      const draft = draftResult.rows[0];
+      if (!draft || draft.status !== 'active') return;
+
+      const itemResult = await db.query(
+        'SELECT * FROM draft_items WHERE id = $1 AND draft_id = $2 AND is_drafted = false',
+        [itemId, draft.id]
+      );
+      if (!itemResult.rows[0]) return;
+
+      clearTimer(code);
+      await startBiddingPhase(code, draft, itemResult.rows[0], participantId);
+    } catch (err) {
+      console.error('Error nominating item:', err);
+    }
+  });
+
+  // ─── place_bid (auction only) ─────────────────────────────────────────────
+
+  socket.on('place_bid', async ({ roomCode, participantId, amount }) => {
+    try {
+      const code = roomCode.toUpperCase();
+      const auction = activeAuctions.get(code);
+      if (!auction || auction.phase !== 'bidding') return;
+
+      const bidAmount = parseInt(amount, 10);
+      if (isNaN(bidAmount) || bidAmount < 1 || bidAmount <= auction.highBid) return;
+
+      // Don't allow a player to outbid themselves
+      if (auction.highBidderId === participantId) return;
+
+      const draftResult = await db.query('SELECT * FROM drafts WHERE room_code = $1', [code]);
+      const draft = draftResult.rows[0];
+      if (!draft || draft.status !== 'active') return;
+
+      // Get bidder info with picks count
+      const bidderResult = await db.query(
+        `SELECT dp.*, COUNT(pick.id)::int AS picks_count
+         FROM draft_participants dp
+         LEFT JOIN draft_picks pick ON pick.participant_id = dp.id
+         WHERE dp.id = $1
+         GROUP BY dp.id`,
+        [participantId]
+      );
+      const bidder = bidderResult.rows[0];
+      if (!bidder || bidder.draft_id !== draft.id) return;
+
+      // Can't bid if roster is full
+      if (bidder.picks_count >= draft.num_rounds) return;
+
+      // Enforce budget constraint: keep $1 per remaining slot after this one
+      const itemsStillNeeded = draft.num_rounds - bidder.picks_count;
+      const maxAllowed = bidder.budget_remaining - (itemsStillNeeded - 1);
+      if (bidAmount > maxAllowed) return;
+
+      // Update in-memory auction state
+      auction.highBid = bidAmount;
+      auction.highBidderId = participantId;
+      auction.timerStartedAt = Date.now();
+      auction.timerDuration = draft.seconds_per_bid * 1000;
+
+      // Reset bid timer (anti-snipe: every new bid resets the clock)
+      startTimer(code, draft.seconds_per_bid, () => {
+        resolveAuction(code, draft.id, auction.nominationNumber);
+      });
+
+      io.to(code).emit('bid_placed', {
+        participantId,
+        displayName: bidder.display_name,
+        amount: bidAmount,
+        timerSeconds: draft.seconds_per_bid,
+      });
+    } catch (err) {
+      console.error('Error placing bid:', err);
+    }
+  });
+
   // ─── disconnect ───────────────────────────────────────────────────────────
 
   socket.on('disconnect', () => {
-    // Socket.io automatically removes the socket from all rooms on disconnect.
-    // No cleanup needed — timer continues server-side, reconnect via join_room.
+    // Socket.io removes socket from rooms on disconnect.
+    // Server-side timers and auction state continue independently.
   });
 };

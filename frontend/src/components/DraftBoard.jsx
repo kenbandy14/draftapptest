@@ -1,10 +1,29 @@
-export default function DraftBoard({ participants, picks, numRounds, currentPickerId, myParticipantId }) {
-  // Build lookup: pickMap[participantId][round] = item_name
+export default function DraftBoard({ participants, picks, numRounds, currentPickerId, myParticipantId, isAuction }) {
+  // For snake: pickMap[participantId][round] = item_name
+  // For auction: pickMap[participantId][slotIndex] = { name, bid }  (1-based sequential)
   const pickMap = {};
-  picks.forEach((pick) => {
-    if (!pickMap[pick.participant_id]) pickMap[pick.participant_id] = {};
-    pickMap[pick.participant_id][pick.round] = pick.item_name;
-  });
+  if (isAuction) {
+    // Group picks per participant in nomination order, assign sequential slot numbers
+    const perPlayer = {};
+    picks
+      .slice()
+      .sort((a, b) => a.overall_pick - b.overall_pick)
+      .forEach((pick) => {
+        if (!perPlayer[pick.participant_id]) perPlayer[pick.participant_id] = [];
+        perPlayer[pick.participant_id].push(pick);
+      });
+    Object.entries(perPlayer).forEach(([pid, playerPicks]) => {
+      pickMap[pid] = {};
+      playerPicks.forEach((pick, idx) => {
+        pickMap[pid][idx + 1] = { name: pick.item_name, bid: pick.bid_amount };
+      });
+    });
+  } else {
+    picks.forEach((pick) => {
+      if (!pickMap[pick.participant_id]) pickMap[pick.participant_id] = {};
+      pickMap[pick.participant_id][pick.round] = pick.item_name;
+    });
+  }
 
   return (
     <div style={{ overflowX: 'auto' }}>
@@ -17,7 +36,7 @@ export default function DraftBoard({ participants, picks, numRounds, currentPick
           <tr>
             <th style={thStyle({ sticky: true })}>Team</th>
             {Array.from({ length: numRounds }, (_, i) => (
-              <th key={i + 1} style={thStyle({})}>Rd {i + 1}</th>
+              <th key={i + 1} style={thStyle({})}>{isAuction ? `Pick ${i + 1}` : `Rd ${i + 1}`}</th>
             ))}
           </tr>
         </thead>
@@ -46,13 +65,32 @@ export default function DraftBoard({ participants, picks, numRounds, currentPick
                   {p.display_name}
                   {isMe && <span className="text-muted text-sm" style={{ marginLeft: 4 }}>(you)</span>}
                 </td>
-                {Array.from({ length: numRounds }, (_, i) => (
-                  <td key={i + 1} style={tdStyle()}>
-                    {pickMap[p.id]?.[i + 1] ?? (
-                      <span style={{ color: 'var(--border)' }}>—</span>
-                    )}
-                  </td>
-                ))}
+                {Array.from({ length: numRounds }, (_, i) => {
+                  const cell = pickMap[p.id]?.[i + 1];
+                  if (isAuction) {
+                    return (
+                      <td key={i + 1} style={tdStyle()}>
+                        {cell ? (
+                          <span>
+                            {cell.name}
+                            {cell.bid != null && (
+                              <span style={{ color: 'var(--primary)', marginLeft: 4, fontSize: '0.75rem' }}>
+                                ${cell.bid}
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--border)' }}>—</span>
+                        )}
+                      </td>
+                    );
+                  }
+                  return (
+                    <td key={i + 1} style={tdStyle()}>
+                      {cell ?? <span style={{ color: 'var(--border)' }}>—</span>}
+                    </td>
+                  );
+                })}
               </tr>
             );
           })}

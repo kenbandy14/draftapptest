@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-export default function ItemList({ items, isMyTurn, onPickItem }) {
+export default function ItemList({ items, isMyTurn, onPickItem, isAuction, onNominateItem }) {
   const [search, setSearch] = useState('');
 
   const available = items.filter(
@@ -15,9 +15,15 @@ export default function ItemList({ items, isMyTurn, onPickItem }) {
         <span className="text-muted text-sm">{items.length - drafted.length} remaining</span>
       </div>
 
-      {isMyTurn && (
+      {isMyTurn && !isAuction && (
         <div className="banner banner-success mb-2" style={{ fontSize: '0.875rem' }}>
           Select an item to draft it.
+        </div>
+      )}
+
+      {isMyTurn && isAuction && (
+        <div className="banner banner-success mb-2" style={{ fontSize: '0.875rem' }}>
+          Select an item to nominate it for auction.
         </div>
       )}
 
@@ -47,12 +53,20 @@ export default function ItemList({ items, isMyTurn, onPickItem }) {
             }}
           >
             <span style={{ fontSize: '0.9rem' }}>{item.name}</span>
-            {isMyTurn && (
+            {isMyTurn && !isAuction && (
               <button
                 className="btn btn-primary btn-sm"
                 onClick={() => onPickItem(item.id)}
               >
                 Draft
+              </button>
+            )}
+            {isMyTurn && isAuction && (
+              <button
+                className="btn btn-warning btn-sm"
+                onClick={() => onNominateItem(item.id)}
+              >
+                Nominate
               </button>
             )}
           </div>

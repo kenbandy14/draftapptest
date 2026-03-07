@@ -31,7 +31,6 @@ export default function Lobby() {
           return;
         }
         if (data.draft.status === 'active') {
-          // If we have a stored participantId, go straight to the room
           if (stored) {
             navigate(`/draft/${roomCode}/room`);
             return;
@@ -120,9 +119,7 @@ export default function Lobby() {
       localStorage.setItem(`participant_${roomCode}`, data.participantId);
       setParticipantId(data.participantId);
 
-      // Broadcast to others in the lobby
       socket.emit('join_room', { roomCode, participantId: data.participantId });
-      // Let other participants know someone joined (server will handle this via room_state refresh)
     } catch {
       setError('Could not reach the server.');
     } finally {
@@ -138,6 +135,7 @@ export default function Lobby() {
   const isHost = myParticipant?.is_host;
   const isFull = draft && participants.length >= draft.num_players;
   const canStart = isHost && isFull;
+  const isAuction = draft?.draft_type === 'auction';
 
   if (loading) {
     return <div className="page text-center text-muted">Loading…</div>;
@@ -163,13 +161,31 @@ export default function Lobby() {
           </div>
 
           <div className="card mb-2">
-            <h2 className="mb-1">{draft.name}</h2>
-            <div className="flex gap-2 text-sm text-muted">
-              <span>{draft.num_rounds} rounds</span>
+            <div className="flex items-center gap-2 mb-1">
+              <h2>{draft.name}</h2>
+              <span className={`badge ${isAuction ? 'badge-warning' : 'badge-primary'}`}>
+                {isAuction ? '🔨 Auction' : '🐍 Snake'}
+              </span>
+            </div>
+            <div className="flex gap-2 text-sm text-muted" style={{ flexWrap: 'wrap' }}>
+              <span>{draft.num_rounds} {isAuction ? 'roster slots' : 'rounds'}</span>
               <span>·</span>
               <span>{draft.num_players} players</span>
-              <span>·</span>
-              <span>{draft.seconds_per_pick}s per pick</span>
+              {isAuction ? (
+                <>
+                  <span>·</span>
+                  <span>${draft.budget_per_player} budget</span>
+                  <span>·</span>
+                  <span>{draft.seconds_per_nomination}s to nominate</span>
+                  <span>·</span>
+                  <span>{draft.seconds_per_bid}s bid timer</span>
+                </>
+              ) : (
+                <>
+                  <span>·</span>
+                  <span>{draft.seconds_per_pick}s per pick</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -198,12 +214,8 @@ export default function Lobby() {
           <div className="card mb-2">
             <div className="flex justify-between items-center mb-2">
               <h3>Players ({participants.length} / {draft.num_players})</h3>
-              {!isFull && (
-                <span className="badge badge-warning">Waiting for players</span>
-              )}
-              {isFull && (
-                <span className="badge badge-success">Ready</span>
-              )}
+              {!isFull && <span className="badge badge-warning">Waiting for players</span>}
+              {isFull && <span className="badge badge-success">Ready</span>}
             </div>
             <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
               {participants.map((p) => (
@@ -215,7 +227,7 @@ export default function Lobby() {
                   <span style={{ flex: 1 }}>{p.display_name}</span>
                   {p.is_host && <span className="badge badge-primary">Host</span>}
                   {p.id === participantId && <span className="text-muted text-sm">(you)</span>}
-                  <span className="text-muted text-sm">Pick #{p.pick_order}</span>
+                  <span className="text-muted text-sm">#{p.pick_order}</span>
                 </li>
               ))}
               {Array.from({ length: draft.num_players - participants.length }).map((_, i) => (
@@ -242,7 +254,9 @@ export default function Lobby() {
                   onClick={handleStartDraft}
                   disabled={!canStart}
                 >
-                  {canStart ? 'Start Draft' : `Waiting for ${draft.num_players - participants.length} more player(s)…`}
+                  {canStart
+                    ? `Start ${isAuction ? 'Auction' : 'Draft'}`
+                    : `Waiting for ${draft.num_players - participants.length} more player(s)…`}
                 </button>
               ) : (
                 <p className="text-muted">Waiting for the host to start the draft…</p>
